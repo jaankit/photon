@@ -26,70 +26,199 @@ jobs:
           git clone --depth 1 -b 5.0 https://github.com/vmware/photon.git photon-5.0
           git clone --depth 1 -b common https://github.com/vmware/photon.git common
 
+      - name: Restore and save ccache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ github.workspace }}/.ccache
+            ${{ github.workspace }}/.ccache-bin
+          key: ccache-photon5-arm64-${{ hashFiles('photon-5.0/SPECS/92/linux/**', 'common/SPECS/92/linux/**') }}
+          restore-keys: |
+            ccache-photon5-arm64-
+
       - name: Build SPECS/92/linux/linux.spec inside Photon 5.0 ARM64 container
         run: |
-          mkdir -p stage/RPMS
-          docker run --rm \
-            -v "$PWD/photon-5.0:/workspace/photon-5.0" \
-            -v "$PWD/common:/workspace/common" \
-            -v "$PWD/stage:/workspace/stage" \
-            photon:5.0 /bin/bash -euxo pipefail -c '
-              # 1. Install base RPM build toolchain & Photon macros
-              tdnf makecache
-              tdnf install -y rpm-build rpmdevtools wget tar xz gawk \
-                              gcc make binutils glibc-devel linux-api-headers \
-                              photon-release
+          mkdir -p .ccache .ccache-bin rpmbuild stage/RPMS
 
-              # 2. Stage spec and local patches/configs into rpmbuild tree
-              TOPDIR="/workspace/rpmbuild"
-              mkdir -p "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+          cat << 'EOF' > build_in_container.sh
+          #!/bin/bash
+          set -euxo pipefail
 
-              SPEC_DIR="/workspace/photon-5.0/SPECS/92/linux"
-              if [ ! -f "${SPEC_DIR}/linux.spec" ]; then
-                SPEC_DIR="/workspace/common/SPECS/92/linux"
-              fi
+          # Ensure host runner user owns cached/staged files even if build exits early
+          trap 'chown -R "${HOST_UID}:${HOST_GID}" /workspace/.ccache /workspace/.ccache-bin /workspace/stage || true' EXIT
 
-              cp -a "${SPEC_DIR}"/* "${TOPDIR}/SOURCES/"
-              cp -a "${SPEC_DIR}/linux.spec" "${TOPDIR}/SPECS/linux.spec"
+          # 1. Install base RPM build toolchain & utilities
+          tdnf makecache
+          tdnf install -y rpm-build rpmdevtools curl wget rsync which tar xz gawk \
+                          gcc make binutils glibc-devel linux-api-headers \
+                          photon-release
 
-              # 3. Download upstream kernel tarball matching Version in linux.spec
-              RPM_DEFINES=(
-                --define "_topdir ${TOPDIR}"
-                --define "photon_subrelease 92"
-                --define "photon_mainline 92"
-                --define "dist .ph5"
-                --define "_enable_debug_packages 0"
-                --define "debug_package %{nil}"
-              )
+          # 2. Install static aarch64 ccache (cached across runs in .ccache-bin)
+          CCACHE_VER="4.14.4"
+          CCACHE_SHA256="d8b20d0a43eba8c22b83c6a22ab5f752493f9daf510fc5c1439231ec622b36fb"
+          if [ ! -x /workspace/.ccache-bin/ccache ]; then
+            CCACHE_ARCHIVE="/tmp/ccache-${CCACHE_VER}-linux-aarch64-musl-static.tar.xz"
+            curl -fsSL --retry 3 -o "${CCACHE_ARCHIVE}" \
+              "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-linux-aarch64-musl-static.tar.xz"
+            echo "${CCACHE_SHA256}  ${CCACHE_ARCHIVE}" | sha256sum -c -
+            mkdir -p /tmp/ccache-extract
+            tar -xJf "${CCACHE_ARCHIVE}" -C /tmp/ccache-extract
+            install -m 0755 "$(find /tmp/ccache-extract -type f -name ccache | head -n1)" /workspace/.ccache-bin/ccache
+            rm -rf "${CCACHE_ARCHIVE}" /tmp/ccache-extract
+          fi
 
-              KVER=$(rpmspec -q "${RPM_DEFINES[@]}" --qf "%{version}\n" "${TOPDIR}/SPECS/linux.spec" | head -n1)
-              KMAJ="${KVER%%.*}"
-              if [ ! -f "${TOPDIR}/SOURCES/linux-${KVER}.tar.xz" ]; then
-                wget -q --show-progress -O "${TOPDIR}/SOURCES/linux-${KVER}.tar.xz" \
-                  "https://cdn.kernel.org/pub/linux/kernel/v${KMAJ}.x/linux-${KVER}.tar.xz"
-              fi
+          install -m 0755 /workspace/.ccache-bin/ccache /usr/local/bin/ccache
+          mkdir -p /usr/local/lib/ccache
+          for COMPILER in gcc cc g++ c++ clang clang++ aarch64-unknown-linux-gnu-gcc aarch64-linux-gnu-gcc; do
+            ln -sf /usr/local/bin/ccache "/usr/local/lib/ccache/${COMPILER}"
+          done
 
-              # 4. Install spec BuildRequires dynamically
-              mapfile -t BUILD_DEPS < <(
-                rpmspec -q --buildrequires "${RPM_DEFINES[@]}" "${TOPDIR}/SPECS/linux.spec" \
-                | awk "{print \$1}"
-              )
-              if [ "${#BUILD_DEPS[@]}" -gt 0 ]; then
-                tdnf install -y "${BUILD_DEPS[@]}"
-              fi
+          cat << 'CCACHE_EOF' > /workspace/.ccache/ccache.conf
+          max_size = 3.0G
+          compression = true
+          compression_level = 6
+          compiler_check = content
+          hash_dir = false
+          base_dir = /workspace/rpmbuild/BUILD
+          sloppiness = file_macro,locale,time_macros
+          CCACHE_EOF
 
-              # 5. Build binary RPMs only (-bb) using all ARM64 cores
-              rpmbuild -bb \
-                "${RPM_DEFINES[@]}" \
-                --define "_smp_mflags -j$(nproc)" \
-                "${TOPDIR}/SPECS/linux.spec"
+          export CCACHE_DIR="/workspace/.ccache"
+          export PATH="/usr/local/lib/ccache:${PATH}"
+          export KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970"
+          export KBUILD_BUILD_USER="photon"
+          export KBUILD_BUILD_HOST="photon-ci"
 
-              cp -av "${TOPDIR}/RPMS/"* /workspace/stage/RPMS/
+          # 3. Stage spec and local patches/configs into rpmbuild tree
+          TOPDIR="/workspace/rpmbuild"
+          rm -rf "${TOPDIR:?}"/*
+          mkdir -p "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+
+          SPEC_DIR="/workspace/photon-5.0/SPECS/92/linux"
+          if [ ! -f "${SPEC_DIR}/linux.spec" ]; then
+            SPEC_DIR="/workspace/common/SPECS/92/linux"
+          fi
+
+          cp -a "${SPEC_DIR}"/. "${TOPDIR}/SOURCES/"
+          cp -a "${SPEC_DIR}/linux.spec" "${TOPDIR}/SPECS/linux.spec"
+
+          RPM_DEFINES=(
+            --define "_topdir ${TOPDIR}"
+            --define "photon_subrelease 92"
+            --define "photon_mainline 92"
+            --define "dist .ph5"
+            --define "_enable_debug_packages 0"
+            --define "debug_package %{nil}"
+          )
+
+          # 4. Install spec BuildRequires dynamically
+          mapfile -t BUILD_DEPS < <(
+            rpmspec -q --buildrequires "${RPM_DEFINES[@]}" "${TOPDIR}/SPECS/linux.spec" \
+            | awk '{print $1}'
+          )
+          if [ "${#BUILD_DEPS[@]}" -gt 0 ]; then
+            tdnf install -y "${BUILD_DEPS[@]}"
+          fi
+
+          # 5. Stage subdirectory patches and download ALL remote Source* tarballs
+          set +x
+          PHOTON_SRC_MIRROR=""
+          if [ -f /workspace/photon-5.0/build-config.json ]; then
+            PHOTON_SRC_MIRROR=$(sed -nE 's/.*"photon-sources-url"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' /workspace/photon-5.0/build-config.json | head -n1 || true)
+          fi
+
+          mapfile -t SPEC_ENTRIES < <(
+            rpmspec -P "${RPM_DEFINES[@]}" "${TOPDIR}/SPECS/linux.spec" | awk '
+              /^%prep([[:space:]]|$)/ { stop = 1 }
+              !stop && tolower($1) ~ /^(source|patch)[0-9]*:/ {
+                sub(/^[^:]+:[[:space:]]*/, "", $0)
+                sub(/[[:space:]]+$/, "", $0)
+                if ($0 != "") print $0
+              }
             '
+          )
+
+          for ENTRY in "${SPEC_ENTRIES[@]}"; do
+            FILENAME="${ENTRY##*/}"
+            DEST="${TOPDIR}/SOURCES/${FILENAME}"
+
+            if [ -f "${DEST}" ]; then
+              continue
+            fi
+
+            if [[ ! "${ENTRY}" =~ ^https?:// ]]; then
+              if [ -f "${SPEC_DIR}/${ENTRY}" ]; then
+                cp -a "${SPEC_DIR}/${ENTRY}" "${DEST}"
+                continue
+              fi
+              LOCAL_MATCH=$(find "${SPEC_DIR}" -type f -name "${FILENAME}" | head -n1 || true)
+              if [ -n "${LOCAL_MATCH}" ]; then
+                cp -a "${LOCAL_MATCH}" "${DEST}"
+                continue
+              fi
+            fi
+
+            CANDIDATES=()
+            if [[ "${ENTRY}" =~ ^https?:// ]]; then
+              CANDIDATES+=("${ENTRY%%#*}")
+            fi
+            if [ -n "${PHOTON_SRC_MIRROR}" ]; then
+              CANDIDATES+=(
+                "${PHOTON_SRC_MIRROR%/}/${FILENAME}"
+                "${PHOTON_SRC_MIRROR%/}/5.0/${FILENAME}"
+              )
+            fi
+            CANDIDATES+=(
+              "https://packages.broadcom.com/photon/photon_sources/5.0/${FILENAME}"
+              "https://packages.vmware.com/photon/photon_sources/5.0/${FILENAME}"
+            )
+            if [[ "${FILENAME}" == ena_linux_*.tar.gz ]]; then
+              CANDIDATES+=(
+                "https://github.com/amzn/amzn-drivers/archive/refs/tags/${FILENAME}"
+                "https://github.com/amzn/amzn-drivers/archive/${FILENAME}"
+              )
+            fi
+
+            DOWNLOADED=0
+            for URL in "${CANDIDATES[@]}"; do
+              echo "Downloading ${FILENAME} from ${URL} ..."
+              if curl -fsSL --retry 3 --connect-timeout 20 -o "${DEST}.part" "${URL}"; then
+                mv "${DEST}.part" "${DEST}"
+                DOWNLOADED=1
+                break
+              fi
+              rm -f "${DEST}.part"
+            done
+
+            if [ "${DOWNLOADED}" -ne 1 ]; then
+              echo "ERROR: Failed to fetch required spec input: ${ENTRY}" >&2
+              exit 1
+            fi
+          done
+          set -x
+
+          # 6. Zero run stats, build binary RPMs (-bb), and print ccache hit rate
+          ccache -z
+          rpmbuild -bb \
+            "${RPM_DEFINES[@]}" \
+            --define "_smp_mflags -j$(nproc)" \
+            "${TOPDIR}/SPECS/linux.spec"
+          ccache -s
+
+          cp -av "${TOPDIR}/RPMS/"* /workspace/stage/RPMS/
+          chmod -R a+rX /workspace/stage/RPMS
+          EOF
+
+          docker run --rm \
+            --hostname photon-ci \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:/workspace" \
+            photon:5.0 /bin/bash /workspace/build_in_container.sh
 
       - name: Upload built ARM64 kernel RPMs
         uses: actions/upload-artifact@v4
         with:
           name: photon-5.0-kernel-aarch64-${{ github.run_number }}
           path: stage/RPMS/aarch64/*.rpm
-          retention-days: 2
+          retention-days: 7

@@ -1,0 +1,95 @@
+name: Daily Photon 5.0 ARM64 Kernel Build
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # Runs daily once at 02:00 UTC
+  workflow_dispatch:     # Allows manual trigger for testing
+
+jobs:
+  build-kernel-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+
+    steps:
+      - name: Free up runner disk space (14 GB -> ~32 GB free)
+        run: |
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /opt/hostedtoolcache \
+                      /usr/local/share/boost
+          sudo docker image prune -af
+          df -h
+
+      - name: Clone vmware/photon (5.0 and common branches)
+        run: |
+          git clone --depth 1 -b 5.0 https://github.com/vmware/photon.git photon-5.0
+          git clone --depth 1 -b common https://github.com/vmware/photon.git common
+
+      - name: Build SPECS/92/linux/linux.spec inside Photon 5.0 ARM64 container
+        run: |
+          mkdir -p stage/RPMS
+          docker run --rm \
+            -v "$PWD/photon-5.0:/workspace/photon-5.0" \
+            -v "$PWD/common:/workspace/common" \
+            -v "$PWD/stage:/workspace/stage" \
+            photon:5.0 /bin/bash -euxo pipefail -c '
+              # 1. Install base RPM build toolchain & Photon macros
+              tdnf makecache
+              tdnf install -y rpm-build rpmdevtools wget tar xz gawk \
+                              gcc make binutils glibc-devel linux-api-headers \
+                              photon-release
+
+              # 2. Stage spec and local patches/configs into rpmbuild tree
+              TOPDIR="/workspace/rpmbuild"
+              mkdir -p "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+
+              SPEC_DIR="/workspace/photon-5.0/SPECS/92/linux"
+              if [ ! -f "${SPEC_DIR}/linux.spec" ]; then
+                SPEC_DIR="/workspace/common/SPECS/92/linux"
+              fi
+
+              cp -a "${SPEC_DIR}"/* "${TOPDIR}/SOURCES/"
+              cp -a "${SPEC_DIR}/linux.spec" "${TOPDIR}/SPECS/linux.spec"
+
+              # 3. Download upstream kernel tarball matching Version in linux.spec
+              RPM_DEFINES=(
+                --define "_topdir ${TOPDIR}"
+                --define "photon_subrelease 92"
+                --define "photon_mainline 92"
+                --define "dist .ph5"
+                --define "_enable_debug_packages 0"
+                --define "debug_package %{nil}"
+              )
+
+              KVER=$(rpmspec -q "${RPM_DEFINES[@]}" --qf "%{version}\n" "${TOPDIR}/SPECS/linux.spec" | head -n1)
+              KMAJ="${KVER%%.*}"
+              if [ ! -f "${TOPDIR}/SOURCES/linux-${KVER}.tar.xz" ]; then
+                wget -q --show-progress -O "${TOPDIR}/SOURCES/linux-${KVER}.tar.xz" \
+                  "https://cdn.kernel.org/pub/linux/kernel/v${KMAJ}.x/linux-${KVER}.tar.xz"
+              fi
+
+              # 4. Install spec BuildRequires dynamically
+              mapfile -t BUILD_DEPS < <(
+                rpmspec -q --buildrequires "${RPM_DEFINES[@]}" "${TOPDIR}/SPECS/linux.spec" \
+                | awk "{print \$1}"
+              )
+              if [ "${#BUILD_DEPS[@]}" -gt 0 ]; then
+                tdnf install -y "${BUILD_DEPS[@]}"
+              fi
+
+              # 5. Build binary RPMs only (-bb) using all ARM64 cores
+              rpmbuild -bb \
+                "${RPM_DEFINES[@]}" \
+                --define "_smp_mflags -j$(nproc)" \
+                "${TOPDIR}/SPECS/linux.spec"
+
+              cp -av "${TOPDIR}/RPMS/"* /workspace/stage/RPMS/
+            '
+
+      - name: Upload built ARM64 kernel RPMs
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-5.0-kernel-aarch64-${{ github.run_number }}
+          path: stage/RPMS/aarch64/*.rpm
+          retention-days: 7
